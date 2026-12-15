@@ -42,6 +42,10 @@ import (
 
 type SPRoleAssignmentManager struct {
 	azAPIClient *azureAPI.AzureAPIClients
+
+	// putRoleDefinition sends one create/update request for the role.
+	// Nil means createUpdateCustomRole; tests replace it.
+	putRoleDefinition func(subscription string, role domain.Role, permissions []string) error
 }
 
 func NewSPRoleAssignmentManager(subscriptionID string) *SPRoleAssignmentManager {
@@ -51,39 +55,51 @@ func NewSPRoleAssignmentManager(subscriptionID string) *SPRoleAssignmentManager 
 	}
 }
 
-// CreateUpdateCustomRole creates or updates a custom role in Azure
-// It retries up to 5 times if it encounters an InvalidActionOrNotAction error
-// It returns an error if it fails to create or update the role
-// It returns a list of invalid actions that were removed from the role
+// CreateUpdateCustomRole creates or updates a custom role in Azure.
+// Azure rejects invalid actions with an InvalidActionOrNotAction error, one
+// action per response, so each rejected action is removed and the update is
+// retried. There is one attempt per permission plus one (at least 5), which is
+// enough to remove every permission if needed.
+// It returns an error if the role could not be created or updated, including
+// when the attempts run out, and the list of invalid actions that were removed.
 func (r *SPRoleAssignmentManager) CreateUpdateCustomRole(subscription string, role domain.Role, permissions []string) (error, []string) { //nolint:staticcheck
-	retryCount := 5
+	put := r.putRoleDefinition
+	if put == nil {
+		put = r.createUpdateCustomRole
+	}
+	retryCount := max(5, len(permissions)+1)
 	permissionsToAdd := permissions
 	var invalidActions []string
+	var lastErr error
 
 	for i := range retryCount {
-		log.Debugf("Creating/Updating Role Definition: %s, Retry: %d", role.RoleDefinitionName, i+1)
-		err := r.createUpdateCustomRole(subscription, role, permissionsToAdd)
-		if err != nil && strings.Contains(err.Error(), "InvalidActionOrNotAction") {
-			errMsg := err.Error()
-			log.Warnf("InvalidActionOrNotAction error occurred. Attempting to remove invalid action...")
-			actionsToRemove, err := domain.GetInvalidActionFromInvalidActionOrNotActionError(errMsg)
-			if err != nil {
-				log.Warnf("Could not get actions to remove from error: %s", err.Error())
-				return err, []string{}
-			}
-			log.Debug("Filtering Invalid Actions: ", actionsToRemove)
-			invalidActions = append(invalidActions, actionsToRemove...)
-			permissionsToAdd = filterInvalidActions(permissionsToAdd, actionsToRemove)
-			continue // retry
+		log.Debugf("Creating/Updating Role Definition: %s, Attempt: %d of %d", role.RoleDefinitionName, i+1, retryCount)
+		err := put(subscription, role, permissionsToAdd)
+		if err == nil {
+			log.Infof("Role definition created/updated successfully")
+			return nil, invalidActions
 		}
-		if err != nil { // not retrying for other errors
+		if !strings.Contains(err.Error(), "InvalidActionOrNotAction") { // not retrying for other errors
 			log.Debugf("Error when updating role: %s", err.Error())
 			return err, []string{}
 		}
-		log.Infof("Role definition created/updated successfully")
-		break
+		lastErr = err
+		log.Warnf("InvalidActionOrNotAction error occurred. Attempting to remove invalid action...")
+		actionsToRemove, perr := domain.GetInvalidActionFromInvalidActionOrNotActionError(err.Error())
+		if perr != nil {
+			log.Warnf("Could not get actions to remove from error: %s", perr.Error())
+			return perr, []string{}
+		}
+		log.Debug("Filtering Invalid Actions: ", actionsToRemove)
+		invalidActions = append(invalidActions, actionsToRemove...)
+		filtered := filterInvalidActions(permissionsToAdd, actionsToRemove)
+		if len(filtered) == len(permissionsToAdd) {
+			// Nothing was removed, so the next attempt would fail the same way.
+			return fmt.Errorf("role definition %s was not created/updated: rejected actions %v are not in the requested permissions: %w", role.RoleDefinitionName, actionsToRemove, err), invalidActions
+		}
+		permissionsToAdd = filtered
 	}
-	return nil, invalidActions
+	return fmt.Errorf("role definition %s was not created/updated after %d attempts (removed invalid actions: %v): %w", role.RoleDefinitionName, retryCount, invalidActions, lastErr), invalidActions
 }
 
 func (r *SPRoleAssignmentManager) createUpdateCustomRole(subscription string, role domain.Role, permissions []string) error {
